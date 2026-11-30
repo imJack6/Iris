@@ -114,6 +114,8 @@ jobs:
           df -h /
 
       - name: Raise Gradle daemon heap
+        # 只有 4 核 / 16G 的托管 runner：Loom、ForgeGradle、ModDevGradle 反编译 Minecraft 时
+        # 项目默认的 3G 堆容易 OOM，这里在 CI 上抬到 5G（GRADLE_USER_HOME > 项目 gradle.properties）。
         run: |
           printf 'org.gradle.jvmargs=-Xmx5g -XX:+HeapDumpOnOutOfMemoryError -Dfile.encoding=UTF-8\n' \
             >> "${GRADLE_USER_HOME:-$HOME/.gradle}/gradle.properties"
@@ -442,16 +444,18 @@ jobs:
           TAG: ${{ needs.metadata.outputs.tag }}
           TITLE: ${{ needs.metadata.outputs.title }}
           REPO: ${{ github.repository }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           shopt -s nullglob
+
           files=(dist/*.jar)
           if [ "${#files[@]}" -eq 0 ]; then
             echo "::error::dist 里没有可发布的 jar"
             exit 1
           fi
 
-          if gh release view "$TAG" >/dev/null 2>&1; then
+          if gh api "repos/$REPO/releases/tags/$TAG" >/dev/null 2>&1; then
             echo "标签 $TAG 已存在，更新说明"
             gh release edit "$TAG" --title "$TITLE" --notes-file "$RUNNER_TEMP/notes.md" --prerelease --latest=false
           else
@@ -462,7 +466,21 @@ jobs:
               --prerelease --latest=false
           fi
 
-          release_id=$(gh release view "$TAG" --json databaseId --jq .databaseId)
+          # 建完立刻查可能碰到读一致性延迟，重试几次；id 必须是纯数字
+          release_id=""
+          for _ in 1 2 3 4 5 6 7 8 9 10; do
+            release_id=$(gh api "repos/$REPO/releases/tags/$TAG" --jq '.id' 2>/dev/null || true)
+            [ -n "$release_id" ] && break
+            sleep 3
+          done
+          case "$release_id" in
+            ''|*[!0-9]*)
+              echo "::error::拿不到 $TAG 的 release id（当前值: '$release_id'）"
+              exit 1
+              ;;
+          esac
+          echo "release id: $release_id"
+
           assets=$(gh api "repos/$REPO/releases/$release_id/assets" --paginate --jq '.[] | "\(.id)\t\(.name)"')
 
           for f in "${files[@]}"; do
@@ -478,4 +496,4 @@ jobs:
             echo "已上传 $name"
           done
 
-          gh release view "$TAG" --json url,assets --jq '.url, (.assets[].name)'
+          gh api "repos/$REPO/releases/tags/$TAG" --jq '.html_url, (.assets[].name)'
