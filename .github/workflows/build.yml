@@ -497,42 +497,33 @@ jobs:
           fi
 
           if gh api "repos/$REPO/releases/tags/$TAG" >/dev/null 2>&1; then
-            echo "标签 $TAG 已存在，更新说明"
             gh release edit "$TAG" --title "$TITLE" --notes-file "$RUNNER_TEMP/notes.md" --prerelease --latest=false
           else
-            gh release create "$TAG" \
-              --target "$GITHUB_SHA" \
-              --title "$TITLE" \
-              --notes-file "$RUNNER_TEMP/notes.md" \
-              --prerelease --latest=false
+            gh release create "$TAG" --target "$GITHUB_SHA" --title "$TITLE" --notes-file "$RUNNER_TEMP/notes.md" --prerelease --latest=false
           fi
 
-          release_id=""
-          for _ in 1 2 3 4 5 6 7 8 9 10; do
-            release_id=$(gh api "repos/$REPO/releases/tags/$TAG" --jq '.id' 2>/dev/null || true)
-            [ -n "$release_id" ] && break
-            sleep 3
-          done
-          case "$release_id" in
-            ''|*[!0-9]*)
-              echo "::error::拿不到 $TAG 的 release id（当前值: '$release_id'）"
-              exit 1
-              ;;
-          esac
-          echo "release id: $release_id"
+          gh api "repos/$REPO/releases/tags/$TAG" --jq '{id, draft, prerelease, assets: (.assets | length)}' || true
 
-          assets=$(gh api "repos/$REPO/releases/$release_id/assets" --paginate --jq '.[] | "\(.id)\t\(.name)"')
-
-          for f in "${files[@]}"; do
-            name=$(basename "$f")
-            for asset_id in $(printf '%s\n' "$assets" | awk -F'\t' -v n="$name" '$2 == n {print $1}'); do
-              echo "删除旧资产 $name ($asset_id)"
-              gh api -X DELETE "repos/$REPO/releases/assets/$asset_id" >/dev/null
+          upload_assets() {
+            if gh release upload "$TAG" 'dist/*.jar' --clobber; then
+              return 0
+            fi
+            local f
+            for f in "${files[@]}"; do
+              gh release upload "$TAG" "$f" --clobber || return 1
             done
-            encoded=$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$name")
-            gh api -X POST "repos/$REPO/releases/$release_id/assets?name=$encoded" \
-              -H "Content-Type: application/octet-stream" --input "$f" >/dev/null
-            echo "已上传 $name"
+          }
+
+          ok=0
+          for attempt in 1 2 3 4 5; do
+            if upload_assets; then ok=1; break; fi
+            echo "::warning::第 $attempt 次上传失败，$(( attempt * 5 ))s 后重试"
+            sleep $(( attempt * 5 ))
           done
+          if [ "$ok" -ne 1 ]; then
+            echo "::error::资产上传失败"
+            gh api "repos/$REPO/releases/tags/$TAG" --jq '{id, draft, tag_name, asset_count: (.assets | length)}' || true
+            exit 1
+          fi
 
           gh api "repos/$REPO/releases/tags/$TAG" --jq '.html_url, (.assets[].name)'
