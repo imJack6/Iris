@@ -441,21 +441,41 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.metadata.outputs.tag }}
           TITLE: ${{ needs.metadata.outputs.title }}
+          REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           shopt -s nullglob
           files=(dist/*.jar)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error::dist 里没有可发布的 jar"
+            exit 1
+          fi
 
           if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "标签 $TAG 已存在，覆盖资产并更新说明"
-            gh release upload "$TAG" "${files[@]}" --clobber
+            echo "标签 $TAG 已存在，更新说明"
             gh release edit "$TAG" --title "$TITLE" --notes-file "$RUNNER_TEMP/notes.md" --prerelease --latest=false
           else
-            gh release create "$TAG" "${files[@]}" \
+            gh release create "$TAG" \
               --target "$GITHUB_SHA" \
               --title "$TITLE" \
               --notes-file "$RUNNER_TEMP/notes.md" \
               --prerelease --latest=false
           fi
+
+          release_id=$(gh release view "$TAG" --json databaseId --jq .databaseId)
+          assets=$(gh api "repos/$REPO/releases/$release_id/assets" --paginate --jq '.[] | "\(.id)\t\(.name)"')
+
+          for f in "${files[@]}"; do
+            name=$(basename "$f")
+            # 同名资产先删，等价于 gh 的 --clobber
+            for asset_id in $(printf '%s\n' "$assets" | awk -F'\t' -v n="$name" '$2 == n {print $1}'); do
+              echo "删除旧资产 $name ($asset_id)"
+              gh api -X DELETE "repos/$REPO/releases/assets/$asset_id" >/dev/null
+            done
+            encoded=$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$name")
+            gh api -X POST "repos/$REPO/releases/$release_id/assets?name=$encoded" \
+              -H "Content-Type: application/octet-stream" --input "$f" >/dev/null
+            echo "已上传 $name"
+          done
 
           gh release view "$TAG" --json url,assets --jq '.url, (.assets[].name)'
