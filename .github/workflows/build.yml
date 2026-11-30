@@ -108,11 +108,6 @@ jobs:
         with:
           cache-read-only: ${{ github.event_name == 'pull_request' }}
 
-      - name: Free runner disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
-          df -h /
-
       - name: Raise Gradle daemon heap
         run: |
           printf 'org.gradle.jvmargs=-Xmx5g -XX:+HeapDumpOnOutOfMemoryError -Dfile.encoding=UTF-8\n' \
@@ -170,26 +165,33 @@ jobs:
       - name: Build packed Bukkit plugin
         run: |
           set -uo pipefail
-          for attempt in 1 2 3 4; do
-            if ./gradlew packedJar \
-                 --init-script "$RUNNER_TEMP/ci.init.gradle" \
-                 --stacktrace --max-workers=4 \
-                 -Dorg.gradle.internal.http.socketTimeout=120000 \
-                 -Dorg.gradle.internal.http.connectionTimeout=60000 \
-                 2>&1 | tee "$RUNNER_TEMP/build.log"; then
+          run_build() {
+            ./gradlew packedJar \
+              --init-script "$RUNNER_TEMP/ci.init.gradle" \
+              --stacktrace --max-workers=4 \
+              -Dorg.gradle.internal.http.socketTimeout=120000 \
+              -Dorg.gradle.internal.http.connectionTimeout=60000 \
+              "$@"
+          }
+          for attempt in 1 2 3; do
+            extra=()
+            if [ "$attempt" -gt 1 ]; then
+              extra=(--refresh-dependencies)
+            fi
+            if run_build "${extra[@]}" 2>&1 | tee "$RUNNER_TEMP/build.log"; then
               exit 0
             fi
-            # 只有网络类失败才重试（JitPack 429 / 读超时 / 连接重置）；编译错误直接失败，避免白跑四遍
-            if grep -qE "Read timed out|Too Many Requests|Could not resolve|Connection reset|UnknownHost|Remote host terminated|Temporary failure in name resolution" "$RUNNER_TEMP/build.log"; then
+            { cat "$RUNNER_TEMP/build.log"; cat build/reports/modded/*.log 2>/dev/null || true; } > "$RUNNER_TEMP/failure.log"
+            if grep -qE "Read timed out|Too Many Requests|Could not resolve|Could not find|Could not determine the dependencies|Connection reset|UnknownHost|Remote host terminated|Temporary failure in name resolution" "$RUNNER_TEMP/failure.log"; then
               delay=$(( attempt * 30 + RANDOM % 30 ))
-              echo "::warning::第 $attempt 次构建因网络失败，${delay}s 后重试"
+              echo "::warning::第 $attempt 次构建因依赖解析/网络问题失败，${delay}s 后用 --refresh-dependencies 重试"
               sleep "$delay"
             else
-              echo "::error::构建失败，且不是网络问题，不重试"
+              echo "::error::构建失败，且不是依赖解析/网络问题，不重试"
               exit 1
             fi
           done
-          echo "::error::packedJar 连续 4 次网络失败"
+          echo "::error::packedJar 连续 3 次依赖解析/网络失败"
           exit 1
 
       - name: Collect plugin jar
@@ -197,7 +199,6 @@ jobs:
           set -euo pipefail
           shopt -s nullglob
           mkdir -p dist
-          # 只保留发布物，排除 sources / javadoc / dev 之类的附属 jar
           jars=()
           for j in build/libs/Iris\ v*.jar; do
             case "$j" in *-sources.jar|*-javadoc.jar|*-dev.jar) continue;; esac
@@ -260,11 +261,6 @@ jobs:
         uses: gradle/actions/setup-gradle@v6
         with:
           cache-read-only: ${{ github.event_name == 'pull_request' }}
-
-      - name: Free runner disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
-          df -h /
 
       - name: Raise Gradle daemon heap
         run: |
@@ -337,27 +333,34 @@ jobs:
       - name: Build ${{ matrix.label }} jar
         run: |
           set -uo pipefail
-          for attempt in 1 2 3 4; do
-            if ./gradlew ${{ matrix.task }} \
-                 -PminecraftVersion=${{ needs.metadata.outputs.minecraft }} \
-                 --init-script "$RUNNER_TEMP/ci.init.gradle" \
-                 --stacktrace --max-workers=4 \
-                 -Dorg.gradle.internal.http.socketTimeout=120000 \
-                 -Dorg.gradle.internal.http.connectionTimeout=60000 \
-                 2>&1 | tee "$RUNNER_TEMP/build.log"; then
+          run_build() {
+            ./gradlew ${{ matrix.task }} \
+              -PminecraftVersion=${{ needs.metadata.outputs.minecraft }} \
+              --init-script "$RUNNER_TEMP/ci.init.gradle" \
+              --stacktrace --max-workers=4 \
+              -Dorg.gradle.internal.http.socketTimeout=120000 \
+              -Dorg.gradle.internal.http.connectionTimeout=60000 \
+              "$@"
+          }
+          for attempt in 1 2 3; do
+            extra=()
+            if [ "$attempt" -gt 1 ]; then
+              extra=(--refresh-dependencies)
+            fi
+            if run_build "${extra[@]}" 2>&1 | tee "$RUNNER_TEMP/build.log"; then
               exit 0
             fi
-            # 只有网络类失败才重试（JitPack 429 / 读超时 / 连接重置）；编译错误直接失败，避免白跑四遍
-            if grep -qE "Read timed out|Too Many Requests|Could not resolve|Connection reset|UnknownHost|Remote host terminated|Temporary failure in name resolution" "$RUNNER_TEMP/build.log"; then
+            { cat "$RUNNER_TEMP/build.log"; cat build/reports/modded/*.log 2>/dev/null || true; } > "$RUNNER_TEMP/failure.log"
+            if grep -qE "Read timed out|Too Many Requests|Could not resolve|Could not find|Could not determine the dependencies|Connection reset|UnknownHost|Remote host terminated|Temporary failure in name resolution" "$RUNNER_TEMP/failure.log"; then
               delay=$(( attempt * 30 + RANDOM % 30 ))
-              echo "::warning::第 $attempt 次构建因网络失败，${delay}s 后重试"
+              echo "::warning::第 $attempt 次构建因依赖解析/网络问题失败，${delay}s 后用 --refresh-dependencies 重试"
               sleep "$delay"
             else
-              echo "::error::构建失败，且不是网络问题，不重试"
+              echo "::error::构建失败，且不是依赖解析/网络问题，不重试"
               exit 1
             fi
           done
-          echo "::error::${{ matrix.task }} 连续 4 次网络失败"
+          echo "::error::${{ matrix.task }} 连续 3 次依赖解析/网络失败"
           exit 1
 
       - name: Collect mod jar
@@ -365,7 +368,6 @@ jobs:
           set -euo pipefail
           shopt -s nullglob
           mkdir -p dist
-          # Loom / Shadow 可能在同一个 libs 目录里留下 sources、javadoc、dev 附属 jar
           jars=()
           for j in adapters/${{ matrix.loader }}/build/*/libs/Iris\ v*.jar; do
             case "$j" in *-sources.jar|*-javadoc.jar|*-dev.jar) continue;; esac
@@ -505,7 +507,6 @@ jobs:
               --prerelease --latest=false
           fi
 
-          # 建完立刻查可能碰到读一致性延迟，重试几次；id 必须是纯数字
           release_id=""
           for _ in 1 2 3 4 5 6 7 8 9 10; do
             release_id=$(gh api "repos/$REPO/releases/tags/$TAG" --jq '.id' 2>/dev/null || true)
@@ -524,7 +525,6 @@ jobs:
 
           for f in "${files[@]}"; do
             name=$(basename "$f")
-            # 同名资产先删，等价于 gh 的 --clobber
             for asset_id in $(printf '%s\n' "$assets" | awk -F'\t' -v n="$name" '$2 == n {print $1}'); do
               echo "删除旧资产 $name ($asset_id)"
               gh api -X DELETE "repos/$REPO/releases/assets/$asset_id" >/dev/null
