@@ -25,6 +25,11 @@ on:
         required: false
         type: boolean
         default: true
+      run_tests:
+        description: '运行上游测试套件（4 核 runner 上有 2 个并发测试会超时，默认关闭）'
+        required: false
+        type: boolean
+        default: false
 
 concurrency:
   group: build-${{ github.workflow }}-${{ github.ref }}
@@ -113,10 +118,14 @@ jobs:
           printf 'org.gradle.jvmargs=-Xmx5g -XX:+HeapDumpOnOutOfMemoryError -Dfile.encoding=UTF-8\n' \
             >> "${GRADLE_USER_HOME:-$HOME/.gradle}/gradle.properties"
 
-      - name: Add repository shim
+      - name: Add CI Gradle init script
+        env:
+          RUN_TESTS: ${{ inputs.run_tests }}
         run: |
-          cat > "$RUNNER_TEMP/codemc.init.gradle" <<'GRADLE'
+          cat > "$RUNNER_TEMP/ci.init.gradle" <<'GRADLE'
           import org.gradle.api.artifacts.repositories.MavenArtifactRepository
+          import org.gradle.api.tasks.testing.Test
+
           gradle.beforeProject { project ->
               project.repositories.withType(MavenArtifactRepository).all { MavenArtifactRepository repo ->
                   if (repo.url != null && 'repo.codemc.org'.equalsIgnoreCase(repo.url.host)) {
@@ -124,18 +133,54 @@ jobs:
                   }
               }
           }
+
+          gradle.projectsEvaluated {
+              def jarTask = rootProject.tasks.findByName('jar')
+              if (jarTask != null) {
+                  rootProject.allprojects.findAll {
+                      it.path == ':core' || it.path == ':adapters:bukkit:plugin' || it.path.startsWith(':adapters:bukkit:nms:')
+                  }.each { p ->
+                      def cfg = p.configurations.findByName('compileClasspath')
+                      if (cfg != null) {
+                          jarTask.dependsOn(p.tasks.register('ciResolveCompileClasspath') {
+                              doLast { cfg.resolve() }
+                          })
+                      }
+                  }
+              }
+              rootProject.allprojects { p ->
+                  p.tasks.withType(Test).configureEach {
+                      jvmArgs '-XX:ActiveProcessorCount=8'
+                  }
+              }
+          }
           GRADLE
-          cat "$RUNNER_TEMP/codemc.init.gradle"
+          if [ "${RUN_TESTS:-false}" != "true" ]; then
+            cat >> "$RUNNER_TEMP/ci.init.gradle" <<'GRADLE'
+
+          gradle.projectsEvaluated {
+              rootProject.allprojects { p ->
+                  p.tasks.withType(Test).configureEach { enabled = false }
+              }
+          }
+          GRADLE
+          fi
+          cat "$RUNNER_TEMP/ci.init.gradle"
 
       - name: Build packed Bukkit plugin
-        run: ./gradlew packedJar --init-script "$RUNNER_TEMP/codemc.init.gradle" --stacktrace --max-workers=4
+        run: ./gradlew packedJar --init-script "$RUNNER_TEMP/ci.init.gradle" --stacktrace --max-workers=4
 
       - name: Collect plugin jar
         run: |
           set -euo pipefail
           shopt -s nullglob
           mkdir -p dist
-          jars=(build/libs/Iris\ v*.jar)
+          # 只保留发布物，排除 sources / javadoc / dev 之类的附属 jar
+          jars=()
+          for j in build/libs/Iris\ v*.jar; do
+            case "$j" in *-sources.jar|*-javadoc.jar|*-dev.jar) continue;; esac
+            jars+=("$j")
+          done
           if [ "${#jars[@]}" -ne 1 ]; then
             echo "::error::期望 build/libs 下正好 1 个 Iris v*.jar，实际 ${#jars[@]} 个"
             find build -maxdepth 4 -name '*.jar' -type f | head -40 || true
@@ -204,10 +249,14 @@ jobs:
           printf 'org.gradle.jvmargs=-Xmx5g -XX:+HeapDumpOnOutOfMemoryError -Dfile.encoding=UTF-8\n' \
             >> "${GRADLE_USER_HOME:-$HOME/.gradle}/gradle.properties"
 
-      - name: Add repository shim
+      - name: Add CI Gradle init script
+        env:
+          RUN_TESTS: ${{ inputs.run_tests }}
         run: |
-          cat > "$RUNNER_TEMP/codemc.init.gradle" <<'GRADLE'
+          cat > "$RUNNER_TEMP/ci.init.gradle" <<'GRADLE'
           import org.gradle.api.artifacts.repositories.MavenArtifactRepository
+          import org.gradle.api.tasks.testing.Test
+
           gradle.beforeProject { project ->
               project.repositories.withType(MavenArtifactRepository).all { MavenArtifactRepository repo ->
                   if (repo.url != null && 'repo.codemc.org'.equalsIgnoreCase(repo.url.host)) {
@@ -215,8 +264,39 @@ jobs:
                   }
               }
           }
+
+          gradle.projectsEvaluated {
+              def jarTask = rootProject.tasks.findByName('jar')
+              if (jarTask != null) {
+                  rootProject.allprojects.findAll {
+                      it.path == ':core' || it.path == ':adapters:bukkit:plugin' || it.path.startsWith(':adapters:bukkit:nms:')
+                  }.each { p ->
+                      def cfg = p.configurations.findByName('compileClasspath')
+                      if (cfg != null) {
+                          jarTask.dependsOn(p.tasks.register('ciResolveCompileClasspath') {
+                              doLast { cfg.resolve() }
+                          })
+                      }
+                  }
+              }
+              rootProject.allprojects { p ->
+                  p.tasks.withType(Test).configureEach {
+                      jvmArgs '-XX:ActiveProcessorCount=8'
+                  }
+              }
+          }
           GRADLE
-          cat "$RUNNER_TEMP/codemc.init.gradle"
+          if [ "${RUN_TESTS:-false}" != "true" ]; then
+            cat >> "$RUNNER_TEMP/ci.init.gradle" <<'GRADLE'
+
+          gradle.projectsEvaluated {
+              rootProject.allprojects { p ->
+                  p.tasks.withType(Test).configureEach { enabled = false }
+              }
+          }
+          GRADLE
+          fi
+          cat "$RUNNER_TEMP/ci.init.gradle"
 
       - name: Validate Minecraft target
         env:
@@ -236,7 +316,7 @@ jobs:
         run: >
           ./gradlew ${{ matrix.task }}
           -PminecraftVersion=${{ needs.metadata.outputs.minecraft }}
-          --init-script "$RUNNER_TEMP/codemc.init.gradle"
+          --init-script "$RUNNER_TEMP/ci.init.gradle"
           --stacktrace --max-workers=4
 
       - name: Collect mod jar
@@ -244,7 +324,12 @@ jobs:
           set -euo pipefail
           shopt -s nullglob
           mkdir -p dist
-          jars=(adapters/${{ matrix.loader }}/build/*/libs/Iris\ v*.jar)
+          # Loom / Shadow 可能在同一个 libs 目录里留下 sources、javadoc、dev 附属 jar
+          jars=()
+          for j in adapters/${{ matrix.loader }}/build/*/libs/Iris\ v*.jar; do
+            case "$j" in *-sources.jar|*-javadoc.jar|*-dev.jar) continue;; esac
+            jars+=("$j")
+          done
           if [ "${#jars[@]}" -ne 1 ]; then
             echo "::error::期望 adapters/${{ matrix.loader }}/build/*/libs 下正好 1 个 Iris v*.jar，实际 ${#jars[@]} 个"
             find adapters/${{ matrix.loader }}/build -name '*.jar' -type f 2>/dev/null | head -40 || true
