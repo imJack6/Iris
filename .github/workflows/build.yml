@@ -114,8 +114,6 @@ jobs:
           df -h /
 
       - name: Raise Gradle daemon heap
-        # 只有 4 核 / 16G 的托管 runner：Loom、ForgeGradle、ModDevGradle 反编译 Minecraft 时
-        # 项目默认的 3G 堆容易 OOM，这里在 CI 上抬到 5G（GRADLE_USER_HOME > 项目 gradle.properties）。
         run: |
           printf 'org.gradle.jvmargs=-Xmx5g -XX:+HeapDumpOnOutOfMemoryError -Dfile.encoding=UTF-8\n' \
             >> "${GRADLE_USER_HOME:-$HOME/.gradle}/gradle.properties"
@@ -170,7 +168,29 @@ jobs:
           cat "$RUNNER_TEMP/ci.init.gradle"
 
       - name: Build packed Bukkit plugin
-        run: ./gradlew packedJar --init-script "$RUNNER_TEMP/ci.init.gradle" --stacktrace --max-workers=4
+        run: |
+          set -uo pipefail
+          for attempt in 1 2 3 4; do
+            if ./gradlew packedJar \
+                 --init-script "$RUNNER_TEMP/ci.init.gradle" \
+                 --stacktrace --max-workers=4 \
+                 -Dorg.gradle.internal.http.socketTimeout=120000 \
+                 -Dorg.gradle.internal.http.connectionTimeout=60000 \
+                 2>&1 | tee "$RUNNER_TEMP/build.log"; then
+              exit 0
+            fi
+            # 只有网络类失败才重试（JitPack 429 / 读超时 / 连接重置）；编译错误直接失败，避免白跑四遍
+            if grep -qE "Read timed out|Too Many Requests|Could not resolve|Connection reset|UnknownHost|Remote host terminated|Temporary failure in name resolution" "$RUNNER_TEMP/build.log"; then
+              delay=$(( attempt * 30 + RANDOM % 30 ))
+              echo "::warning::第 $attempt 次构建因网络失败，${delay}s 后重试"
+              sleep "$delay"
+            else
+              echo "::error::构建失败，且不是网络问题，不重试"
+              exit 1
+            fi
+          done
+          echo "::error::packedJar 连续 4 次网络失败"
+          exit 1
 
       - name: Collect plugin jar
         run: |
@@ -315,11 +335,30 @@ jobs:
           PY
 
       - name: Build ${{ matrix.label }} jar
-        run: >
-          ./gradlew ${{ matrix.task }}
-          -PminecraftVersion=${{ needs.metadata.outputs.minecraft }}
-          --init-script "$RUNNER_TEMP/ci.init.gradle"
-          --stacktrace --max-workers=4
+        run: |
+          set -uo pipefail
+          for attempt in 1 2 3 4; do
+            if ./gradlew ${{ matrix.task }} \
+                 -PminecraftVersion=${{ needs.metadata.outputs.minecraft }} \
+                 --init-script "$RUNNER_TEMP/ci.init.gradle" \
+                 --stacktrace --max-workers=4 \
+                 -Dorg.gradle.internal.http.socketTimeout=120000 \
+                 -Dorg.gradle.internal.http.connectionTimeout=60000 \
+                 2>&1 | tee "$RUNNER_TEMP/build.log"; then
+              exit 0
+            fi
+            # 只有网络类失败才重试（JitPack 429 / 读超时 / 连接重置）；编译错误直接失败，避免白跑四遍
+            if grep -qE "Read timed out|Too Many Requests|Could not resolve|Connection reset|UnknownHost|Remote host terminated|Temporary failure in name resolution" "$RUNNER_TEMP/build.log"; then
+              delay=$(( attempt * 30 + RANDOM % 30 ))
+              echo "::warning::第 $attempt 次构建因网络失败，${delay}s 后重试"
+              sleep "$delay"
+            else
+              echo "::error::构建失败，且不是网络问题，不重试"
+              exit 1
+            fi
+          done
+          echo "::error::${{ matrix.task }} 连续 4 次网络失败"
+          exit 1
 
       - name: Collect mod jar
         run: |
