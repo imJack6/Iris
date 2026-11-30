@@ -113,8 +113,22 @@ jobs:
           printf 'org.gradle.jvmargs=-Xmx5g -XX:+HeapDumpOnOutOfMemoryError -Dfile.encoding=UTF-8\n' \
             >> "${GRADLE_USER_HOME:-$HOME/.gradle}/gradle.properties"
 
+      - name: Add repository shim
+        run: |
+          cat > "$RUNNER_TEMP/codemc.init.gradle" <<'GRADLE'
+          import org.gradle.api.artifacts.repositories.MavenArtifactRepository
+          gradle.beforeProject { project ->
+              project.repositories.withType(MavenArtifactRepository).all { MavenArtifactRepository repo ->
+                  if (repo.url != null && 'repo.codemc.org'.equalsIgnoreCase(repo.url.host)) {
+                      repo.url = 'https://repo.codemc.io/repository/maven-public/'
+                  }
+              }
+          }
+          GRADLE
+          cat "$RUNNER_TEMP/codemc.init.gradle"
+
       - name: Build packed Bukkit plugin
-        run: ./gradlew packedJar --stacktrace --max-workers=4
+        run: ./gradlew packedJar --init-script "$RUNNER_TEMP/codemc.init.gradle" --stacktrace --max-workers=4
 
       - name: Collect plugin jar
         run: |
@@ -190,6 +204,20 @@ jobs:
           printf 'org.gradle.jvmargs=-Xmx5g -XX:+HeapDumpOnOutOfMemoryError -Dfile.encoding=UTF-8\n' \
             >> "${GRADLE_USER_HOME:-$HOME/.gradle}/gradle.properties"
 
+      - name: Add repository shim
+        run: |
+          cat > "$RUNNER_TEMP/codemc.init.gradle" <<'GRADLE'
+          import org.gradle.api.artifacts.repositories.MavenArtifactRepository
+          gradle.beforeProject { project ->
+              project.repositories.withType(MavenArtifactRepository).all { MavenArtifactRepository repo ->
+                  if (repo.url != null && 'repo.codemc.org'.equalsIgnoreCase(repo.url.host)) {
+                      repo.url = 'https://repo.codemc.io/repository/maven-public/'
+                  }
+              }
+          }
+          GRADLE
+          cat "$RUNNER_TEMP/codemc.init.gradle"
+
       - name: Validate Minecraft target
         env:
           MC: ${{ needs.metadata.outputs.minecraft }}
@@ -208,6 +236,7 @@ jobs:
         run: >
           ./gradlew ${{ matrix.task }}
           -PminecraftVersion=${{ needs.metadata.outputs.minecraft }}
+          --init-script "$RUNNER_TEMP/codemc.init.gradle"
           --stacktrace --max-workers=4
 
       - name: Collect mod jar
