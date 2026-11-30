@@ -10,172 +10,338 @@ on:
       - master
       - dev
   workflow_dispatch:
+    inputs:
+      minecraft_version:
+        description: '目标 Minecraft 版本（留空则用 gradle.properties 里的 minecraftVersion）'
+        required: false
+        type: string
+      build_mods:
+        description: '同时构建 Fabric / Forge / NeoForge 模组 jar'
+        required: false
+        type: boolean
+        default: true
+      publish_release:
+        description: '构建完成后发布 Pre-release'
+        required: false
+        type: boolean
+        default: true
+
+concurrency:
+  group: build-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  VOLMIT_PACKAGING: release
 
 jobs:
-  build:
+  metadata:
+    name: 读取版本信息
     runs-on: ubuntu-latest
-    
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      minecraft: ${{ steps.meta.outputs.minecraft }}
+      short_sha: ${{ steps.meta.outputs.short_sha }}
+      tag: ${{ steps.meta.outputs.tag }}
+      title: ${{ steps.meta.outputs.title }}
     steps:
-    - name: Checkout repository
-      uses: actions/checkout@v4
-      with:
-        fetch-depth: 0
-    
-    - name: Setup Java 25
-      uses: actions/setup-java@v5
-      with:
-        java-version: '25'
-        distribution: 'temurin'
-    
-    - name: Setup Gradle
-      uses: gradle/actions/setup-gradle@v3
-      with:
-        gradle-version: '9.5.1'
-    
-    - name: Make gradlew executable
-      run: chmod +x gradlew
-    
-    - name: Clean previous builds
-      run: |
-        rm -f build/*.jar 2>/dev/null || true
-        rm -f *.jar 2>/dev/null || true
-    
-    - name: Build with Gradle
-      run: ./gradlew buildAll
-      env:
-        GRADLE_OPTS: -Dorg.gradle.daemon=false
-    
-    - name: Get Git version info
-      id: version
-      run: |
-        SHORT_SHA=$(git rev-parse --short HEAD)
-        BRANCH_NAME=${GITHUB_REF#refs/heads/}
-        TIMESTAMP=$(date +'%Y-%m-%d %H:%M:%S')
-        
-        echo "SHORT_SHA=$SHORT_SHA" >> $GITHUB_OUTPUT
-        echo "BRANCH=$BRANCH_NAME" >> $GITHUB_OUTPUT
-        echo "TIMESTAMP=$TIMESTAMP" >> $GITHUB_OUTPUT
-        echo "VERSION=$SHORT_SHA" >> $GITHUB_OUTPUT
-    
-    - name: Find and rename JAR file
-      id: find_jar
-      run: |
-        # 1. 查找原始的 JAR 文件
-        echo "Searching for JAR files..."
-        
-        # 检查常见的构建输出目录
-        ORIGINAL_JAR=""
-        
-        if [ -f "build/libs/Iris.jar" ]; then
-          ORIGINAL_JAR="build/libs/Iris.jar"
-        elif [ -f "build/Iris.jar" ]; then
-          ORIGINAL_JAR="build/Iris.jar"
-        else
-          # 查找 Iris-*.jar 文件（但不包含哈希的）
-          ORIGINAL_JAR=$(find build -name "Iris-*.jar" -type f ! -name "*-*.jar" | head -1)
-          if [ -z "$ORIGINAL_JAR" ]; then
-            # 查找任何 Iris*.jar
-            ORIGINAL_JAR=$(find build -name "Iris*.jar" -type f ! -name "*${{ steps.version.outputs.SHORT_SHA }}*" | head -1)
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - name: Read gradle.properties
+        id: meta
+        env:
+          REQUESTED_MC: ${{ inputs.minecraft_version }}
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^irisVersion=//p' gradle.properties | tr -d '[:space:]')
+          minecraft=$(sed -n 's/^minecraftVersion=//p' gradle.properties | tr -d '[:space:]')
+          branch=${GITHUB_REF_NAME}
+
+          if [ -n "${REQUESTED_MC:-}" ]; then
+            if ! printf '%s' "$REQUESTED_MC" | grep -Eq '^[0-9]+(\.[0-9]+)+$'; then
+              echo "::error::minecraft_version '$REQUESTED_MC' 不是合法的 Minecraft 版本号"
+              exit 1
+            fi
+            minecraft="$REQUESTED_MC"
           fi
-        fi
-        
-        if [ -z "$ORIGINAL_JAR" ]; then
-          echo "Error: No JAR file found!"
-          find build -name "*.jar" -type f 2>/dev/null || echo "No JAR files found"
-          exit 1
-        fi
-        
-        echo "Original JAR found: $ORIGINAL_JAR"
-        
-        # 2. 提取基础名称（去掉 .jar 扩展名）
-        ORIGINAL_NAME=$(basename "$ORIGINAL_JAR" .jar)
-        echo "Original name: $ORIGINAL_NAME"
-        
-        # 3. 检查是否已经包含哈希值
-        if [[ "$ORIGINAL_NAME" == *"-${{ steps.version.outputs.SHORT_SHA }}" ]]; then
-          # 如果已经包含哈希值，直接使用
-          FINAL_NAME="$ORIGINAL_NAME.jar"
-          FINAL_PATH="$ORIGINAL_JAR"
-          echo "JAR already has hash in name"
-        else
-          # 4. 构建新的文件名：基础名称 + 哈希
-          FINAL_NAME="${ORIGINAL_NAME}-${{ steps.version.outputs.SHORT_SHA }}.jar"
-          FINAL_PATH="build/$FINAL_NAME"
-          
-          # 5. 复制并重命名，删除原文件
-          cp "$ORIGINAL_JAR" "$FINAL_PATH"
-          echo "Renamed to: $FINAL_NAME"
-        fi
-        
-        # 6. 清理其他可能的重复文件
-        echo "Cleaning up duplicate files..."
-        
-        # 删除没有哈希的文件
-        find build -name "Iris.jar" -type f -delete 2>/dev/null || true
-        find build -name "Iris-*.jar" -type f ! -name "*-${{ steps.version.outputs.SHORT_SHA }}.jar" -delete 2>/dev/null || true
-        find build -name "iris-*.jar" -type f ! -name "*${{ steps.version.outputs.SHORT_SHA }}*" -delete 2>/dev/null || true
-        
-        # 7. 确保只有一个文件存在
-        echo "Remaining JAR files:"
-        find build -name "*.jar" -type f 2>/dev/null || echo "No JAR files"
-        
-        # 8. 设置输出
-        echo "FINAL_PATH=$FINAL_PATH" >> $GITHUB_OUTPUT
-        echo "FINAL_NAME=$FINAL_NAME" >> $GITHUB_OUTPUT
-    
-    - name: Verify single JAR file
-      run: |
-        echo "Verifying JAR files..."
-        JAR_COUNT=$(find build -name "*.jar" -type f 2>/dev/null | wc -l)
-        echo "Found $JAR_COUNT JAR file(s)"
-        
-        if [ $JAR_COUNT -eq 0 ]; then
-          echo "Error: No JAR file found!"
-          exit 1
-        elif [ $JAR_COUNT -gt 1 ]; then
-          echo "Warning: Multiple JAR files found:"
-          find build -name "*.jar" -type f
-          echo "Keeping only the one with hash..."
-          # 只保留带哈希的文件
-          find build -name "*.jar" -type f ! -name "*${{ steps.version.outputs.SHORT_SHA }}*" -delete 2>/dev/null || true
-          echo "After cleanup:"
-          find build -name "*.jar" -type f 2>/dev/null || echo "No JAR files"
-        fi
-    
-    - name: Upload artifact
-      uses: actions/upload-artifact@v4
-      with:
-        name: iris-${{ steps.version.outputs.SHORT_SHA }}
-        path: |
-          build/*.jar
-        retention-days: 7
-        if-no-files-found: error
-    
-    - name: Create Pre-release
-      if: github.event_name == 'push' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/dev')
-      uses: softprops/action-gh-release@v1
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      with:
-        tag_name: pre-${{ steps.version.outputs.VERSION }}
-        name: "Pre-release ${{ steps.version.outputs.VERSION }} (${{ steps.version.outputs.BRANCH }})"
-        body: |
-          ## 自动构建的预发布版本
-          
-          **版本:** ${{ steps.version.outputs.VERSION }}
-          **分支:** ${{ steps.version.outputs.BRANCH }}
-          **构建时间:** ${{ steps.version.outputs.TIMESTAMP }}
-          **提交:** ${{ github.sha }}
-          
-          ### 下载
-          文件: [${{ steps.find_jar.outputs.FINAL_NAME }}](${{ steps.find_jar.outputs.FINAL_NAME }})
-          
-          ### 提交信息
-          ```text
-          ${{ github.event.head_commit.message }}
-          ```
-        draft: false
-        prerelease: true
-        files: |
-          ${{ steps.find_jar.outputs.FINAL_PATH }}
-        generate_release_notes: false
+
+          [ -n "$version" ] || { echo "::error::gradle.properties 缺少 irisVersion"; exit 1; }
+          [ -n "$minecraft" ] || { echo "::error::gradle.properties 缺少 minecraftVersion"; exit 1; }
+
+          short_sha=$(git rev-parse --short=7 HEAD)
+          {
+            echo "version=$version"
+            echo "minecraft=$minecraft"
+            echo "short_sha=$short_sha"
+            echo "tag=pre-$short_sha"
+            echo "title=Iris v$version pre-release ($branch, ${short_sha})"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "irisVersion=$version  minecraftVersion=$minecraft  commit=$short_sha  branch=$branch"
+
+  bukkit:
+    name: Bukkit / Paper 插件
+    runs-on: ubuntu-latest
+    needs: metadata
+    timeout-minutes: 150
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Setup Java 25
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-read-only: ${{ github.event_name == 'pull_request' }}
+
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+          df -h /
+
+      - name: Raise Gradle daemon heap
+        run: |
+          printf 'org.gradle.jvmargs=-Xmx5g -XX:+HeapDumpOnOutOfMemoryError -Dfile.encoding=UTF-8\n' \
+            >> "${GRADLE_USER_HOME:-$HOME/.gradle}/gradle.properties"
+
+      - name: Build packed Bukkit plugin
+        run: ./gradlew packedJar --stacktrace --max-workers=4
+
+      - name: Collect plugin jar
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          mkdir -p dist
+          jars=(build/libs/Iris\ v*.jar)
+          if [ "${#jars[@]}" -ne 1 ]; then
+            echo "::error::期望 build/libs 下正好 1 个 Iris v*.jar，实际 ${#jars[@]} 个"
+            find build -maxdepth 4 -name '*.jar' -type f | head -40 || true
+            exit 1
+          fi
+          jar="${jars[0]}"
+          unzip -l "$jar" | grep -q ' plugin.yml$' || { echo "::error::$jar 里没有 plugin.yml，不是 Bukkit 插件"; exit 1; }
+          cp "$jar" dist/
+          ls -lh dist
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: iris-bukkit
+          path: dist/*.jar
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
+
+  modded:
+    name: ${{ matrix.label }} 模组
+    runs-on: ubuntu-latest
+    needs: metadata
+    timeout-minutes: 210
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_mods }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - loader: fabric
+            label: Fabric
+            task: buildFabric
+            marker: fabric.mod.json
+          - loader: forge
+            label: Forge
+            task: buildForge
+            marker: META-INF/mods.toml
+          - loader: neoforge
+            label: NeoForge
+            task: buildNeoforge
+            marker: META-INF/neoforge.mods.toml
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Setup Java 25
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-read-only: ${{ github.event_name == 'pull_request' }}
+
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+          df -h /
+
+      - name: Raise Gradle daemon heap
+        run: |
+          printf 'org.gradle.jvmargs=-Xmx5g -XX:+HeapDumpOnOutOfMemoryError -Dfile.encoding=UTF-8\n' \
+            >> "${GRADLE_USER_HOME:-$HOME/.gradle}/gradle.properties"
+
+      - name: Validate Minecraft target
+        env:
+          MC: ${{ needs.metadata.outputs.minecraft }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, sys
+          mc = os.environ["MC"]
+          targets = json.load(open("gradle/mod-targets.json"))
+          if mc not in targets:
+              sys.exit(f"::error::gradle/mod-targets.json 里没有 Minecraft {mc}，可选：{', '.join(targets)}")
+          print(f"目标 Minecraft: {mc}")
+          PY
+
+      - name: Build ${{ matrix.label }} jar
+        run: >
+          ./gradlew ${{ matrix.task }}
+          -PminecraftVersion=${{ needs.metadata.outputs.minecraft }}
+          --stacktrace --max-workers=4
+
+      - name: Collect mod jar
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          mkdir -p dist
+          jars=(adapters/${{ matrix.loader }}/build/*/libs/Iris\ v*.jar)
+          if [ "${#jars[@]}" -ne 1 ]; then
+            echo "::error::期望 adapters/${{ matrix.loader }}/build/*/libs 下正好 1 个 Iris v*.jar，实际 ${#jars[@]} 个"
+            find adapters/${{ matrix.loader }}/build -name '*.jar' -type f 2>/dev/null | head -40 || true
+            exit 1
+          fi
+          jar="${jars[0]}"
+          unzip -l "$jar" | grep -q " ${{ matrix.marker }}$" || {
+            echo "::error::$jar 里没有 ${{ matrix.marker }}，不是 ${{ matrix.label }} 模组 jar"
+            exit 1
+          }
+          cp "$jar" dist/
+          ls -lh dist
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: iris-${{ matrix.loader }}
+          path: dist/*.jar
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: iris-${{ matrix.loader }}-build-log
+          path: build/reports/modded/*.log
+          if-no-files-found: ignore
+          retention-days: 7
+          overwrite: true
+
+  release:
+    name: 发布 Pre-release
+    runs-on: ubuntu-latest
+    needs:
+      - metadata
+      - bukkit
+      - modded
+    if: >-
+      always()
+      && needs.metadata.result == 'success'
+      && needs.bukkit.result == 'success'
+      && (needs.modded.result == 'success' || needs.modded.result == 'skipped')
+      && (github.event_name == 'push'
+          || (github.event_name == 'workflow_dispatch' && inputs.publish_release))
+    permissions:
+      contents: write
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 20
+
+      - name: Download artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: iris-*
+          path: dist
+          merge-multiple: true
+
+      - name: Compose release notes
+        env:
+          VERSION: ${{ needs.metadata.outputs.version }}
+          MINECRAFT: ${{ needs.metadata.outputs.minecraft }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          cd dist
+          jars=(*.jar)
+          if [ "${#jars[@]}" -eq 0 ]; then
+            echo "::error::没有可发布的 jar"
+            exit 1
+          fi
+
+          {
+            echo "## Iris 自动预发布构建"
+            echo
+            echo "| 项目 | 值 |"
+            echo "| --- | --- |"
+            echo "| 版本 | \`$VERSION\` |"
+            echo "| Minecraft | \`$MINECRAFT\` |"
+            echo "| 分支 | \`${GITHUB_REF_NAME}\` |"
+            echo "| 提交 | \`${GITHUB_SHA}\` |"
+            echo "| 构建时间 | $(date -u '+%Y-%m-%d %H:%M:%S') UTC |"
+            echo
+            echo "### 下载"
+            echo
+            echo "| 文件 | 大小 | SHA-256 |"
+            echo "| --- | --- | --- |"
+            for f in "${jars[@]}"; do
+              size=$(awk -v bytes="$(stat -c%s "$f")" 'BEGIN { printf "%.1f MB", bytes / 1048576 }')
+              echo "| \`$f\` | $size | \`$(sha256sum "$f" | cut -d' ' -f1)\` |"
+            done
+            echo
+            echo "### 提交信息"
+            echo
+            echo '```text'
+            git -C "$GITHUB_WORKSPACE" log -n 10 --pretty=format:'%h %s (%an)'
+            echo
+            echo '```'
+          } > "$RUNNER_TEMP/notes.md"
+
+          cat "$RUNNER_TEMP/notes.md"
+
+      - name: Publish pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.metadata.outputs.tag }}
+          TITLE: ${{ needs.metadata.outputs.title }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(dist/*.jar)
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "标签 $TAG 已存在，覆盖资产并更新说明"
+            gh release upload "$TAG" "${files[@]}" --clobber
+            gh release edit "$TAG" --title "$TITLE" --notes-file "$RUNNER_TEMP/notes.md" --prerelease --latest=false
+          else
+            gh release create "$TAG" "${files[@]}" \
+              --target "$GITHUB_SHA" \
+              --title "$TITLE" \
+              --notes-file "$RUNNER_TEMP/notes.md" \
+              --prerelease --latest=false
+          fi
+
+          gh release view "$TAG" --json url,assets --jq '.url, (.assets[].name)'
